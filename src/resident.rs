@@ -3,7 +3,7 @@
 //! Space. Ctrl+Alt+= adds a Space.
 //! Plain keys and Esc are only grabbed while the overlay shows, so they keep working elsewhere.
 use crate::keys::{resolve, Config};
-use crate::{add_space, focus, overlay, send, spaces, switch};
+use crate::{add_space, focus, login, overlay, send, spaces, switch};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -128,9 +128,11 @@ pub fn run() -> Result<(), String> {
     }
 
     let show_item = MenuItem::new("Show Spaces (Ctrl+Alt+Space)", true, None);
+    let login_item = CheckMenuItem::new("Start at Login", true, login::enabled(), None);
     let quit_item = MenuItem::new("Quit tessera", true, None);
     let menu = Menu::new();
     menu.append(&show_item).map_err(|e| e.to_string())?;
+    menu.append(&login_item).map_err(|e| e.to_string())?;
     menu.append(&quit_item).map_err(|e| e.to_string())?;
 
     // Asking apps who is frontmost can block on a hung app, so it stays off the main thread.
@@ -187,7 +189,13 @@ pub fn run() -> Result<(), String> {
         }
 
         while let Ok(e) = MenuEvent::receiver().try_recv() {
-            if e.id == *quit_item.id() {
+            if e.id == *login_item.id() {
+                if let Err(e) = login::set(login_item.is_checked()) {
+                    eprintln!("tessera: {e}");
+                }
+                // A click flips the checkbox even when macOS refused, so show the real state.
+                login_item.set_checked(login::enabled());
+            } else if e.id == *quit_item.id() {
                 hide(&mut overlay, &manager);
                 *flow = ControlFlow::Exit;
             } else if e.id == *show_item.id() && overlay.is_none() {

@@ -2,6 +2,7 @@
 mod add_space;
 mod focus;
 mod keys;
+mod layout;
 mod overlay;
 mod resident;
 mod send;
@@ -36,7 +37,8 @@ fn run(args: &[String]) -> Result<(), String> {
         [cmd, key] if cmd == "switch" => switch::switch_to(keys::resolve(key)?),
         [cmd, key] if cmd == "send" => send::send_to(keys::resolve(key)?, None),
         [cmd, key, flag, owner] if cmd == "send" && flag == "--expect" => send::send_to(keys::resolve(key)?, Some(owner)),
-        _ => Err("usage: tessera list | tessera switch <key> | tessera send <key> | tessera add | tessera run".into()),
+        [cmd, rest @ ..] if cmd == "layout" => layout::command(rest),
+        _ => Err("usage: tessera list | switch <key> | send <key> | add | run | layout save|restore|list".into()),
     }
 }
 

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 type AXUIElementRef = *const c_void;
 
+const ALL_WINDOWS: u32 = 0;
 const ON_SCREEN_ONLY: u32 = 1;
 const EXCLUDE_DESKTOP: u32 = 16;
 const AX_POINT: u32 = 1;
@@ -39,11 +40,12 @@ extern "C" {
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
 }
 
-struct Window {
-    id: u32,
-    pid: i32,
-    owner: String,
-    bounds: CGRect,
+pub struct Window {
+    pub id: u32,
+    pub pid: i32,
+    pub owner: String,
+    pub bounds: CGRect,
+    pub on_screen: bool,
 }
 
 /// A window belongs to the display holding its center.
@@ -140,9 +142,18 @@ fn windows_on(display: &CGRect) -> Vec<Window> {
 
 /// On-screen app windows passing the filter, frontmost first.
 fn windows_where(keep: impl Fn(&CGRect) -> bool) -> Vec<Window> {
+    list_windows(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, keep)
+}
+
+/// App windows on every Space, frontmost first. Includes hidden helper windows.
+pub fn all_windows() -> Vec<Window> {
+    list_windows(ALL_WINDOWS, |_| true)
+}
+
+fn list_windows(options: u32, keep: impl Fn(&CGRect) -> bool) -> Vec<Window> {
     let mut found = Vec::new();
     unsafe {
-        let raw = CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0);
+        let raw = CGWindowListCopyWindowInfo(options, 0);
         if raw.is_null() {
             return found;
         }
@@ -168,7 +179,8 @@ fn windows_where(keep: impl Fn(&CGRect) -> bool) -> Vec<Window> {
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             let id = num(w, "kCGWindowNumber").unwrap_or(0.0) as u32;
-            found.push(Window { id, pid: pid as i32, owner, bounds });
+            let on_screen = get(w, "kCGWindowIsOnscreen").and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from);
+            found.push(Window { id, pid: pid as i32, owner, bounds, on_screen });
         }
     }
     found
@@ -193,7 +205,7 @@ unsafe fn ax_frame(el: AXUIElementRef) -> Option<CGRect> {
 
 /// Raises the AX window matching these bounds and makes its app frontmost.
 /// False when the app has no such window, e.g. an invisible overlay.
-unsafe fn raise(w: &Window) -> bool {
+pub(crate) unsafe fn raise(w: &Window) -> bool {
     let app = AXUIElementCreateApplication(w.pid);
     if app.is_null() {
         return false;
@@ -226,7 +238,7 @@ unsafe fn is_frontmost(pid: i32) -> bool {
         .is_some_and(bool::from)
 }
 
-unsafe fn wait_frontmost(pid: i32) -> bool {
+pub(crate) unsafe fn wait_frontmost(pid: i32) -> bool {
     for _ in 0..20 {
         if is_frontmost(pid) {
             return true;
@@ -265,6 +277,31 @@ pub fn focused_window() -> Result<Grabbable, String> {
         }
     }
     Err(format!("cannot find the focused window of {}", w.owner))
+}
+
+/// Sets a window's position and size. Position goes twice: a window growing near a screen
+/// edge gets pushed back by macOS, and only the second set lands it.
+pub fn set_frame(w: &Window, frame: &CGRect) -> Result<(), String> {
+    unsafe {
+        let app = AXUIElementCreateApplication(w.pid);
+        let _app = CFType::wrap_under_create_rule(app as CFTypeRef);
+        let list = ax_attr(app, "AXWindows").ok_or_else(|| format!("{} exposes no windows", w.owner))?;
+        let list = list.as_CFTypeRef() as CFArrayRef;
+        for i in 0..CFArrayGetCount(list) {
+            let el = CFArrayGetValueAtIndex(list, i) as AXUIElementRef;
+            if !ax_frame(el).is_some_and(|f| close_to(&f, &w.bounds)) {
+                continue;
+            }
+            let position = CFType::wrap_under_create_rule(AXValueCreate(AX_POINT, &frame.origin as *const _ as *const c_void));
+            let size = CFType::wrap_under_create_rule(AXValueCreate(AX_SIZE, &frame.size as *const _ as *const c_void));
+            let (p, s) = (CFString::new("AXPosition"), CFString::new("AXSize"));
+            AXUIElementSetAttributeValue(el, p.as_concrete_TypeRef(), position.as_CFTypeRef());
+            AXUIElementSetAttributeValue(el, s.as_concrete_TypeRef(), size.as_CFTypeRef());
+            AXUIElementSetAttributeValue(el, p.as_concrete_TypeRef(), position.as_CFTypeRef());
+            return Ok(());
+        }
+    }
+    Err(format!("cannot find the window of {} to resize", w.owner))
 }
 
 /// Moving a window onto another display by position needs no drag, and lands it on

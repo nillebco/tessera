@@ -2,8 +2,9 @@
 //! of the focused Space, or with --all of every Space, and restoring works the same for both.
 //!
 //! Spaces are stored as a display name plus position on that display, so a layout survives
-//! Space IDs and Mission Control numbers changing. Windows match by window ID, then by app:
-//! window titles of hidden Spaces are unavailable without Screen Recording permission.
+//! Space IDs and Mission Control numbers changing. Windows match by window ID, which only
+//! lasts until the app restarts, then by title, then by the app's remaining windows in ID
+//! order. Titles need Screen Recording permission.
 use crate::focus::{all_windows, display_name, focused_display, focused_window, raise, set_frame, wait_frontmost, Window};
 use crate::send::send_to;
 use crate::spaces::{read_displays, spaces_of_window, Display};
@@ -23,6 +24,9 @@ const USAGE: &str = "usage: tessera layout save <name> [--all] [--only <app>] | 
 pub struct SavedWindow {
     pub app: String,
     pub id: u32,
+    /// Absent from layouts saved before titles were recorded.
+    #[serde(default)]
+    pub title: String,
     pub display: String,
     /// Position among this display's desktops, from 0.
     pub space: usize,
@@ -88,6 +92,7 @@ fn save(name: &str, all_spaces: bool, only_app: Option<&str>) -> Result<(), Stri
         .map(|(w, display, space)| SavedWindow {
             app: w.owner,
             id: w.id,
+            title: w.title,
             display,
             space,
             x: w.bounds.origin.x,
@@ -106,31 +111,47 @@ fn save(name: &str, all_spaces: bool, only_app: Option<&str>) -> Result<(), Stri
     let saved: Layout = toml::from_str(&text).map_err(|e| e.to_string())?;
     println!("saved {} window(s) to {}", saved.window.len(), file.display());
     for w in &saved.window {
-        println!("  {} on {} Space {}", w.app, w.display, w.space + 1);
+        println!("  {} on {} Space {}: {}", w.app, w.display, w.space + 1, if w.title.is_empty() { "(no title)" } else { &w.title });
+    }
+    if saved.window.iter().all(|w| w.title.is_empty()) {
+        println!("no titles were readable, so restoring after an app restart will guess: grant Screen Recording");
     }
     Ok(())
 }
 
-/// Index into `live` for each saved window: same window ID first, then the same app's
-/// windows in ID order, since IDs change when an app restarts.
-fn match_windows(saved: &[SavedWindow], live: &[(u32, String)]) -> Vec<Option<usize>> {
+/// The stable part of a title: editors show "project — file", and the file changes.
+fn project(title: &str) -> &str {
+    title.split_once(" — ").map_or(title, |(p, _)| p)
+}
+
+fn same_project(a: &str, b: &str) -> bool {
+    !a.is_empty() && project(a) == project(b)
+}
+
+/// Index into `live` (id, app, title) for each saved window: same window ID, then exact title,
+/// then same project, then the app's remaining windows in ID order. Each pass runs over all
+/// saved windows, so a weaker match never takes a window a stronger one wanted.
+fn match_windows(saved: &[SavedWindow], live: &[(u32, String, String)]) -> Vec<Option<usize>> {
+    let passes: [&dyn Fn(&SavedWindow, &(u32, String, String)) -> bool; 4] = [
+        &|s, l| l.0 == s.id,
+        &|s, l| !s.title.is_empty() && l.2 == s.title,
+        &|s, l| same_project(&s.title, &l.2),
+        &|_, _| true,
+    ];
+    let mut order: Vec<usize> = (0..live.len()).collect();
+    order.sort_by_key(|j| live[*j].0);
     let mut claimed = HashSet::new();
     let mut result = vec![None; saved.len()];
-    for (i, s) in saved.iter().enumerate() {
-        if let Some(j) = live.iter().position(|(id, app)| *id == s.id && *app == s.app) {
-            claimed.insert(j);
-            result[i] = Some(j);
-        }
-    }
-    for (i, s) in saved.iter().enumerate() {
-        if result[i].is_some() {
-            continue;
-        }
-        let mut same_app: Vec<usize> = (0..live.len()).filter(|j| live[*j].1 == s.app && !claimed.contains(j)).collect();
-        same_app.sort_by_key(|j| live[*j].0);
-        if let Some(j) = same_app.first() {
-            claimed.insert(*j);
-            result[i] = Some(*j);
+    for pass in passes {
+        for (i, s) in saved.iter().enumerate() {
+            if result[i].is_some() {
+                continue;
+            }
+            let found = order.iter().copied().find(|j| !claimed.contains(j) && live[*j].1 == s.app && pass(s, &live[*j]));
+            if let Some(j) = found {
+                claimed.insert(j);
+                result[i] = Some(j);
+            }
         }
     }
     result
@@ -208,7 +229,7 @@ fn restore(name: &str) -> Result<(), String> {
     let layout: Layout = toml::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
 
     let displays = read_displays()?;
-    let live: Vec<(u32, String)> = session(&displays).into_iter().map(|(w, _, _)| (w.id, w.owner)).collect();
+    let live: Vec<(u32, String, String)> = session(&displays).into_iter().map(|(w, _, _)| (w.id, w.owner, w.title)).collect();
     let matches = match_windows(&layout.window, &live);
 
     let before: Vec<u32> = displays
@@ -225,7 +246,11 @@ fn restore(name: &str) -> Result<(), String> {
             None => Err("not open".to_string()),
         };
         match outcome {
-            Ok(()) => println!("restored {}", saved.app),
+            Ok(()) => {
+                let l = &live[m.expect("restored windows were matched")];
+                let guessed = l.0 != saved.id && !same_project(&saved.title, &l.2);
+                println!("restored {}: {}{}", saved.app, l.2, if guessed { " (guessed: title differs from the saved one)" } else { "" });
+            }
             Err(e) => {
                 failed += 1;
                 println!("skipped {}: {e}", saved.app);
@@ -291,25 +316,62 @@ pub fn command(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn saved(app: &str, id: u32) -> SavedWindow {
-        SavedWindow { app: app.into(), id, display: "D".into(), space: 0, x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    fn saved(app: &str, id: u32, title: &str) -> SavedWindow {
+        SavedWindow { app: app.into(), id, title: title.into(), display: "D".into(), space: 0, x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    }
+
+    fn live(id: u32, app: &str, title: &str) -> (u32, String, String) {
+        (id, app.to_string(), title.to_string())
     }
 
     #[test]
     fn exact_ids_win_before_falling_back_to_app() {
-        let s = [saved("Zen", 99), saved("Zen", 5)];
-        let live = [(5, "Zen".to_string()), (7, "Zen".to_string())];
-        assert_eq!(match_windows(&s, &live), [Some(1), Some(0)]);
+        let s = [saved("Zen", 99, ""), saved("Zen", 5, "")];
+        let l = [live(5, "Zen", ""), live(7, "Zen", "")];
+        assert_eq!(match_windows(&s, &l), [Some(1), Some(0)]);
     }
 
     #[test]
     fn id_reused_by_another_app_does_not_match() {
-        assert_eq!(match_windows(&[saved("Zen", 5)], &[(5, "Ghostty".to_string())]), [None]);
+        assert_eq!(match_windows(&[saved("Zen", 5, "")], &[live(5, "Ghostty", "")]), [None]);
     }
 
     #[test]
     fn closed_apps_and_extra_windows_stay_unmatched() {
-        let s = [saved("Zen", 1), saved("Zen", 2)];
-        assert_eq!(match_windows(&s, &[(8, "Zen".to_string())]), [Some(0), None]);
+        let s = [saved("Zen", 1, ""), saved("Zen", 2, "")];
+        assert_eq!(match_windows(&s, &[live(8, "Zen", "")]), [Some(0), None]);
+    }
+
+    #[test]
+    fn after_a_restart_titles_decide_not_id_order() {
+        let s = [saved("Zed", 1, "adc — a.http"), saved("Zed", 2, "tscmf")];
+        let l = [live(50, "Zed", "tscmf"), live(60, "Zed", "adc — a.http")];
+        assert_eq!(match_windows(&s, &l), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn a_different_open_file_still_matches_the_project() {
+        let s = [saved("Zed", 1, "brain — old.md"), saved("Zed", 2, "adc — a.http")];
+        let l = [live(50, "Zed", "adc — other.http"), live(60, "Zed", "brain — new.md")];
+        assert_eq!(match_windows(&s, &l), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn exact_title_beats_a_project_match_claimed_earlier() {
+        let s = [saved("Zed", 1, "brain — a.md"), saved("Zed", 2, "brain — b.md")];
+        let l = [live(50, "Zed", "brain — b.md"), live(60, "Zed", "brain — a.md")];
+        assert_eq!(match_windows(&s, &l), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn empty_titles_never_match_by_title() {
+        assert!(!same_project("", ""));
+    }
+
+    #[test]
+    fn layouts_saved_before_titles_still_load() {
+        let old = "[[window]]\napp = \"Zed\"\nid = 1\ndisplay = \"D\"\nspace = 0\nx = 0.0\ny = 0.0\nwidth = 1.0\nheight = 1.0\n";
+        let layout: Layout = toml::from_str(old).unwrap();
+        assert_eq!(layout.window[0].title, "");
     }
 }

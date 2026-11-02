@@ -46,6 +46,8 @@ pub struct Window {
     pub id: u32,
     pub pid: i32,
     pub owner: String,
+    /// Empty without Screen Recording permission, which macOS requires to read it.
+    pub title: String,
     pub bounds: CGRect,
     pub on_screen: bool,
 }
@@ -185,7 +187,8 @@ fn list_windows(options: u32, keep: impl Fn(&CGRect) -> bool) -> Vec<Window> {
                 continue;
             }
             let on_screen = get(w, "kCGWindowIsOnscreen").and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from);
-            found.push(Window { id, pid: pid as i32, owner, bounds, on_screen });
+            let title = get(w, "kCGWindowName").and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
+            found.push(Window { id, pid: pid as i32, owner, title, bounds, on_screen });
         }
     }
     found

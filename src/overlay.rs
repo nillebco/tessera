@@ -4,6 +4,7 @@ use crate::focus::{display_bounds, display_label};
 use crate::keys::Config;
 use crate::spaces::read_displays;
 use core_graphics::display::CGDisplay;
+use core_graphics::geometry::CGPoint;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -18,7 +19,8 @@ const PAD: f64 = 20.0;
 const HEADER: f64 = 36.0;
 const NUMBER_HEIGHT: f64 = 60.0;
 const OVERLAY_LEVEL: isize = 1000;
-const HOLDER_SIDE: f64 = 100.0;
+const HOLDER_SIDE: f64 = 40.0;
+const HOLDER_ALPHA: f64 = 0.06;
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
@@ -99,9 +101,10 @@ pub fn show(mtm: MainThreadMarker) -> Result<Vec<Retained<NSPanel>>, String> {
     Ok(panels)
 }
 
-/// An invisible window on an empty display. macOS has no focused display of its own: focus
-/// follows a window, so an empty display needs one for other apps to open there. Only a
-/// titled window can become key, and it must land on the Space that is showing right now.
+/// A near-invisible window on an empty display, for other apps to open there. Taking focus
+/// is not enough: macOS only moves its active display on a click, so the window must catch
+/// one. Below about 5% opacity clicks pass through to the wallpaper, which activates Finder. Only a titled window can become key, and it must land on the Space
+/// that is showing right now.
 /// macOS only lets this app activate when it runs from its bundle, not as a bare binary.
 pub fn hold_focus(uuid: &str, mtm: MainThreadMarker) -> Result<Retained<NSWindow>, String> {
     let primary_height = CGDisplay::main().bounds().size.height;
@@ -118,12 +121,20 @@ pub fn hold_focus(uuid: &str, mtm: MainThreadMarker) -> Result<Retained<NSWindow
         )
     };
     unsafe { window.setReleasedWhenClosed(false) };
-    window.setAlphaValue(0.0);
-    window.setIgnoresMouseEvents(true);
+    window.setAlphaValue(HOLDER_ALPHA);
     window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace | NSWindowCollectionBehavior::Transient);
     let app = NSApplication::sharedApplication(mtm);
+    window.setFrameOrigin(NSPoint::new(x, y));
     window.makeKeyAndOrderFront(None);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     Ok(window)
+}
+
+/// Where to click a window, in CoreGraphics coordinates. macOS may place it elsewhere than
+/// asked, and a click that misses it lands on the wallpaper.
+pub fn window_center(window: &NSWindow) -> CGPoint {
+    let primary_height = CGDisplay::main().bounds().size.height;
+    let f = window.frame();
+    CGPoint::new(f.origin.x + f.size.width / 2.0, primary_height - f.origin.y - f.size.height / 2.0)
 }

@@ -7,7 +7,7 @@ use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
-use core_graphics::event::CGEvent;
+use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use std::ffi::c_void;
@@ -181,6 +181,9 @@ fn list_windows(options: u32, keep: impl Fn(&CGRect) -> bool) -> Vec<Window> {
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             let id = num(w, "kCGWindowNumber").unwrap_or(0.0) as u32;
+            if pid as u32 == std::process::id() {
+                continue;
+            }
             let on_screen = get(w, "kCGWindowIsOnscreen").and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from);
             found.push(Window { id, pid: pid as i32, owner, bounds, on_screen });
         }
@@ -333,6 +336,15 @@ pub fn move_window_to(g: &Grabbable, at: CGPoint) -> Result<(), String> {
 /// Gives focus to the display's frontmost window. None means the display has no window, and
 /// only the cursor moved: clicking the wallpaper would activate Finder, which can pull
 /// another display's Space along.
+/// A real click, which is what moves macOS's active display.
+pub fn click_at(at: CGPoint) -> Result<(), String> {
+    for kind in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| "no event source")?;
+        CGEvent::new_mouse_event(source, kind, at, CGMouseButton::Left).map_err(|_| "no mouse event")?.post(CGEventTapLocation::HID);
+    }
+    Ok(())
+}
+
 /// Asks macOS to show its Accessibility prompt if this app has not been granted it yet.
 pub fn request_accessibility() -> bool {
     unsafe {

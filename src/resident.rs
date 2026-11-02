@@ -20,6 +20,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(5);
 const TITLE_REFRESH: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(30);
+const HOLDER_SETTLE: Duration = Duration::from_millis(150);
 
 fn key_code(key: char) -> Option<Code> {
     Some(match key {
@@ -165,7 +166,16 @@ pub fn run() -> Result<(), String> {
 
         while let Ok(display) = empty_rx.try_recv() {
             match overlay::hold_focus(&display, mtm) {
-                Ok(window) => holder = Some(window),
+                Ok(window) => {
+                    let at = overlay::window_center(&window);
+                    holder = Some(window);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(HOLDER_SETTLE);
+                        if let Err(e) = focus::click_at(at) {
+                            eprintln!("tessera: {e}");
+                        }
+                    });
+                }
                 Err(e) => eprintln!("tessera: {e}"),
             }
         }

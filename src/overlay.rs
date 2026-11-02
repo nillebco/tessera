@@ -1,0 +1,99 @@
+//! Numbered tiles on each display, one per Space. Purely visual: it never takes
+//! focus or mouse events, and the resident process owns the keys while it shows.
+use crate::focus::{display_bounds, display_label};
+use crate::keys::Config;
+use crate::spaces::read_displays;
+use core_graphics::display::CGDisplay;
+use objc2::rc::Retained;
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSBackingStoreType, NSBox, NSBoxType, NSColor, NSFont, NSPanel, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+const TILE: f64 = 96.0;
+const GAP: f64 = 12.0;
+const PAD: f64 = 20.0;
+const HEADER: f64 = 36.0;
+const NUMBER_HEIGHT: f64 = 60.0;
+const OVERLAY_LEVEL: isize = 1000;
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+
+fn add_box(parent: &NSView, frame: NSRect, fill: &NSColor, radius: f64, mtm: MainThreadMarker) {
+    let b = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    b.setBoxType(NSBoxType::Custom);
+    b.setTitlePosition(NSTitlePosition::NoTitle);
+    b.setBorderWidth(0.0);
+    b.setCornerRadius(radius);
+    b.setFillColor(fill);
+    parent.addSubview(&b);
+}
+
+fn add_label(parent: &NSView, text: &str, frame: NSRect, size: f64, color: &NSColor, mtm: MainThreadMarker) {
+    let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    l.setFont(Some(&NSFont::boldSystemFontOfSize(size)));
+    l.setTextColor(Some(color));
+    l.setAlignment(NSTextAlignment::Center);
+    l.setFrame(frame);
+    parent.addSubview(&l);
+}
+
+/// Shows one panel per display and returns them; order them out to hide.
+pub fn show(mtm: MainThreadMarker) -> Result<Vec<Retained<NSPanel>>, String> {
+    let primary_height = CGDisplay::main().bounds().size.height;
+    let white = NSColor::whiteColor();
+    let panel_fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.08, 0.1, 0.92);
+    let tile_fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.22, 0.26, 1.0);
+    let current_fill = NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.42, 0.9, 1.0);
+
+    let config = Config::load()?;
+    let mut panels = Vec::new();
+    for d in read_displays()? {
+        let screen = display_bounds(&d.id)?;
+        let count = d.spaces.len() as f64;
+        let width = (PAD * 2.0 + count * TILE + (count - 1.0).max(0.0) * GAP).max(320.0);
+        let height = PAD * 2.0 + HEADER + TILE;
+        // CoreGraphics measures from the top-left of the main display, AppKit from its bottom-left.
+        let x = screen.origin.x + (screen.size.width - width) / 2.0;
+        let y = primary_height - screen.origin.y - screen.size.height + (screen.size.height - height) / 2.0;
+
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
+            rect(x, y, width, height),
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        unsafe { panel.setReleasedWhenClosed(false) };
+        panel.setLevel(OVERLAY_LEVEL);
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setIgnoresMouseEvents(true);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+
+        let content = panel.contentView().ok_or("panel has no content view")?;
+        add_box(&content, rect(0.0, 0.0, width, height), &panel_fill, 16.0, mtm);
+        add_label(&content, &display_label(&d.id), rect(PAD, PAD + TILE + 6.0, width - PAD * 2.0, 24.0), 16.0, &white, mtm);
+
+        let row = count * TILE + (count - 1.0).max(0.0) * GAP;
+        let mut tile_x = (width - row) / 2.0;
+        for (s, label) in d.spaces.iter().zip(config.labels_of(&d)) {
+            let fill = if s.id == d.current { &current_fill } else { &tile_fill };
+            add_box(&content, rect(tile_x, PAD, TILE, TILE), fill, 12.0, mtm);
+            let text = label.unwrap_or_else(|| if s.desktop.is_none() { "FS".into() } else { "·".into() });
+            add_label(&content, &text, rect(tile_x, PAD + (TILE - NUMBER_HEIGHT) / 2.0, TILE, NUMBER_HEIGHT), 44.0, &white, mtm);
+            tile_x += TILE + GAP;
+        }
+        panel.orderFrontRegardless();
+        panels.push(panel);
+    }
+    Ok(panels)
+}

@@ -8,7 +8,7 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSPanel;
+use objc2_app_kit::{NSPanel, NSWindow};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
@@ -77,6 +77,18 @@ fn show(overlay: &mut Option<Overlay>, manager: &GlobalHotKeyManager, mtm: MainT
     *overlay = Some(Overlay { panels, shown_at: Instant::now(), keys });
 }
 
+/// Switches off the main thread, because it waits for the animation. An empty display comes
+/// back on the channel, since only the main thread can open the window that holds its focus.
+fn spawn_switch(key: String, empty: mpsc::Sender<String>) {
+    std::thread::spawn(move || match resolve(&key).and_then(switch::switch_to) {
+        Ok(Some(display)) => {
+            let _ = empty.send(display);
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("tessera: {e}"),
+    });
+}
+
 /// The menu bar shows the focused display's current key.
 fn current_title() -> Option<String> {
     let focused = focus::focused_display()?;
@@ -89,6 +101,9 @@ fn current_title() -> Option<String> {
 
 pub fn run() -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("must run on the main thread")?;
+    if !focus::request_accessibility() {
+        eprintln!("tessera: waiting for Accessibility permission");
+    }
     let mut event_loop = EventLoopBuilder::new().build();
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
 
@@ -128,6 +143,8 @@ pub fn run() -> Result<(), String> {
         std::thread::sleep(TITLE_REFRESH);
     });
 
+    let (empty_tx, empty_rx) = mpsc::channel::<String>();
+    let mut holder: Option<Retained<NSWindow>> = None;
     let mut tray: Option<TrayIcon> = None;
     let mut overlay: Option<Overlay> = None;
     let mut menu = Some(menu);
@@ -143,6 +160,13 @@ pub fn run() -> Result<(), String> {
             match built {
                 Ok(t) => tray = Some(t),
                 Err(e) => eprintln!("tessera: no menu bar item: {e}"),
+            }
+        }
+
+        while let Ok(display) = empty_rx.try_recv() {
+            match overlay::hold_focus(&display, mtm) {
+                Ok(window) => holder = Some(window),
+                Err(e) => eprintln!("tessera: {e}"),
             }
         }
 
@@ -182,12 +206,10 @@ pub fn run() -> Result<(), String> {
                 continue;
             }
             if let Some((_, c)) = switch_keys.iter().find(|(k, _)| k.id() == e.id) {
-                let key = c.to_string();
-                std::thread::spawn(move || {
-                    if let Err(e) = resolve(&key).and_then(switch::switch_to) {
-                        eprintln!("tessera: {e}");
-                    }
-                });
+                if let Some(w) = holder.take() {
+                    w.orderOut(None);
+                }
+                spawn_switch(c.to_string(), empty_tx.clone());
                 continue;
             }
             if let Some((_, c)) = send_keys.iter().find(|(k, _)| k.id() == e.id) {
@@ -203,12 +225,10 @@ pub fn run() -> Result<(), String> {
             if let Some(target) = pressed {
                 hide(&mut overlay, &manager);
                 if let Some(c) = target {
-                    // Switching waits for the animation, which must not freeze the menu bar.
-                    std::thread::spawn(move || {
-                        if let Err(e) = resolve(&c.to_string()).and_then(switch::switch_to) {
-                            eprintln!("tessera: {e}");
-                        }
-                    });
+                    if let Some(w) = holder.take() {
+                        w.orderOut(None);
+                    }
+                    spawn_switch(c.to_string(), empty_tx.clone());
                 }
             }
         }

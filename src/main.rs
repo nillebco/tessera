@@ -29,12 +29,18 @@ fn list() -> Result<(), String> {
     Ok(())
 }
 
+/// Launched from Tessera.app, where macOS passes no arguments.
+fn in_app_bundle() -> bool {
+    std::env::current_exe().is_ok_and(|e| e.to_string_lossy().contains(".app/Contents/MacOS/"))
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args {
+        [] if in_app_bundle() => resident::run(),
         [cmd] if cmd == "list" => list(),
         [cmd] if cmd == "run" => resident::run(),
         [cmd] if cmd == "add" => add_space::add_space(),
-        [cmd, key] if cmd == "switch" => switch::switch_to(keys::resolve(key)?),
+        [cmd, key] if cmd == "switch" => switch::switch_to(keys::resolve(key)?).map(|_| ()),
         [cmd, key] if cmd == "send" => send::send_to(keys::resolve(key)?, None),
         [cmd, key, flag, owner] if cmd == "send" && flag == "--expect" => send::send_to(keys::resolve(key)?, Some(owner)),
         [cmd, rest @ ..] if cmd == "layout" => layout::command(rest),

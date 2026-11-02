@@ -7,8 +7,8 @@ use core_graphics::display::CGDisplay;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBox, NSBoxType, NSColor, NSFont, NSPanel, NSTextAlignment, NSTextField, NSTitlePosition,
-    NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSColor, NSFont, NSPanel, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -18,6 +18,7 @@ const PAD: f64 = 20.0;
 const HEADER: f64 = 36.0;
 const NUMBER_HEIGHT: f64 = 60.0;
 const OVERLAY_LEVEL: isize = 1000;
+const HOLDER_SIDE: f64 = 100.0;
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
@@ -96,4 +97,33 @@ pub fn show(mtm: MainThreadMarker) -> Result<Vec<Retained<NSPanel>>, String> {
         panels.push(panel);
     }
     Ok(panels)
+}
+
+/// An invisible window on an empty display. macOS has no focused display of its own: focus
+/// follows a window, so an empty display needs one for other apps to open there. Only a
+/// titled window can become key, and it must land on the Space that is showing right now.
+/// macOS only lets this app activate when it runs from its bundle, not as a bare binary.
+pub fn hold_focus(uuid: &str, mtm: MainThreadMarker) -> Result<Retained<NSWindow>, String> {
+    let primary_height = CGDisplay::main().bounds().size.height;
+    let screen = display_bounds(uuid)?;
+    let x = screen.origin.x + (screen.size.width - HOLDER_SIDE) / 2.0;
+    let y = primary_height - screen.origin.y - screen.size.height + (screen.size.height - HOLDER_SIDE) / 2.0;
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            rect(x, y, HOLDER_SIDE, HOLDER_SIDE),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setAlphaValue(0.0);
+    window.setIgnoresMouseEvents(true);
+    window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace | NSWindowCollectionBehavior::Transient);
+    let app = NSApplication::sharedApplication(mtm);
+    window.makeKeyAndOrderFront(None);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    Ok(window)
 }

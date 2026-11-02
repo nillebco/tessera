@@ -103,7 +103,8 @@ pub fn post(code: u16, mods: u64) -> Result<(), String> {
     Ok(())
 }
 
-pub fn switch_to(n: u32) -> Result<(), String> {
+/// Returns the display's UUID when it has no window to take focus.
+pub fn switch_to(n: u32) -> Result<Option<String>, String> {
     let (display, target) = read_displays()?
         .into_iter()
         .find_map(|d| d.spaces.iter().find(|s| s.desktop == Some(n)).map(|s| (d.id.clone(), s.id)))
@@ -133,9 +134,16 @@ pub fn switch_to(n: u32) -> Result<(), String> {
         // Windows of the new Space only list as on-screen once the animation ends.
         sleep(Duration::from_millis(SPACE_ANIMATION_MS));
     }
-    let app = focus_display(&display)?;
-    println!("desktop {n}: focused {app}");
-    Ok(())
+    match focus_display(&display)? {
+        Some(app) => {
+            println!("desktop {n}: focused {app}");
+            Ok(None)
+        }
+        None => {
+            println!("desktop {n}: display is empty, cursor moved");
+            Ok(Some(display))
+        }
+    }
 }
 
 #[cfg(test)]

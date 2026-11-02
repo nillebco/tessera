@@ -3,7 +3,7 @@ use crate::spaces::get;
 use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
-use core_foundation::dictionary::CFDictionaryRef;
+use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
@@ -29,6 +29,8 @@ const FALLBACK_GRAB_X: f64 = 60.0;
 extern "C" {
     fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> CFTypeRef;
     fn CFUUIDCreateString(alloc: *const c_void, uuid: CFTypeRef) -> CFStringRef;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn CoreDisplay_DisplayCreateInfoDictionary(display: u32) -> CFDictionaryRef;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
@@ -328,7 +330,21 @@ pub fn move_window_to(g: &Grabbable, at: CGPoint) -> Result<(), String> {
     Err(format!("lost the focused window of {}", g.owner))
 }
 
-pub fn focus_display(uuid: &str) -> Result<String, String> {
+/// Gives focus to the display's frontmost window. None means the display has no window, and
+/// only the cursor moved: clicking the wallpaper would activate Finder, which can pull
+/// another display's Space along.
+/// Asks macOS to show its Accessibility prompt if this app has not been granted it yet.
+pub fn request_accessibility() -> bool {
+    unsafe {
+        let options = CFDictionary::from_CFType_pairs(&[(
+            CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt),
+            CFBoolean::true_value(),
+        )]);
+        AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef())
+    }
+}
+
+pub fn focus_display(uuid: &str) -> Result<Option<String>, String> {
     let bounds = display_bounds(uuid)?;
     let center = CGPoint::new(bounds.origin.x + bounds.size.width / 2.0, bounds.origin.y + bounds.size.height / 2.0);
     unsafe {
@@ -339,7 +355,7 @@ pub fn focus_display(uuid: &str) -> Result<String, String> {
                 continue;
             }
             if wait_frontmost(w.pid) {
-                return Ok(w.owner.clone());
+                return Ok(Some(w.owner.clone()));
             }
             return Err(format!("raised {} but it did not become frontmost", w.owner));
         }
@@ -348,8 +364,7 @@ pub fn focus_display(uuid: &str) -> Result<String, String> {
             return Err(format!("could not raise any window on the display: {owners:?}"));
         }
     }
-    // Clicking the wallpaper would activate Finder, which can pull another display's Space along.
-    Ok("nothing, display is empty (cursor moved)".into())
+    Ok(None)
 }
 
 #[cfg(test)]

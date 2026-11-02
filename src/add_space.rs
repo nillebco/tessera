@@ -124,8 +124,6 @@ pub fn add_space() -> Result<(), String> {
     println!("added Space on key {key}");
     // Numbering runs across displays, so every desktop after this one has just moved up too.
     let highest = displays.iter().flat_map(|d| &d.spaces).filter_map(|s| s.desktop).max().unwrap_or(0);
-    if let Err(hint) = (1..=highest.min(16)).try_for_each(|n| hotkey(n).map(|_| ())) {
-        println!("to reach every Space: {hint}");
-    }
+    (1..=highest.min(16)).try_for_each(|n| hotkey(n).map(|_| ()))?;
     Ok(())
 }

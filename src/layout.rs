@@ -1,10 +1,10 @@
-//! Saves where windows are and puts them back. A layout is a TOML file holding either the
-//! whole session or one window, and restoring works the same for both.
+//! Saves where windows are and puts them back. A layout is a TOML file holding every window
+//! of the focused Space, or with --all of every Space, and restoring works the same for both.
 //!
 //! Spaces are stored as a display name plus position on that display, so a layout survives
 //! Space IDs and Mission Control numbers changing. Windows match by window ID, then by app:
 //! window titles of hidden Spaces are unavailable without Screen Recording permission.
-use crate::focus::{all_windows, display_name, focused_window, raise, set_frame, wait_frontmost, Window};
+use crate::focus::{all_windows, display_name, focused_display, focused_window, raise, set_frame, wait_frontmost, Window};
 use crate::send::send_to;
 use crate::spaces::{read_displays, spaces_of_window, Display};
 use crate::switch::switch_to;
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 const SETTLE: Duration = Duration::from_millis(300);
 const FRAME_TOLERANCE: f64 = 4.0;
-const USAGE: &str = "usage: tessera layout save <name> [--window] [--only <app>] | restore <name> | list";
+const USAGE: &str = "usage: tessera layout save <name> [--all] [--only <app>] | restore <name> | list";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedWindow {
@@ -70,12 +70,20 @@ fn session(displays: &[Display]) -> Vec<(Window, String, usize)> {
     found
 }
 
-fn save(name: &str, only_focused: bool, only_app: Option<&str>) -> Result<(), String> {
+/// The display name and position of the Space showing on the focused display.
+fn focused_space(displays: &[Display]) -> Result<(String, usize), String> {
+    let uuid = focused_display().ok_or("cannot tell which display has focus")?;
+    let d = displays.iter().find(|d| d.id.eq_ignore_ascii_case(&uuid)).ok_or("focused display has no Spaces")?;
+    let position = desktop_position(d, d.current).ok_or("cannot save a fullscreen Space")?;
+    Ok((display_name(&d.id), position))
+}
+
+fn save(name: &str, all_spaces: bool, only_app: Option<&str>) -> Result<(), String> {
     let displays = read_displays()?;
-    let focused = if only_focused { Some(focused_window()?.id) } else { None };
+    let scope = if all_spaces { None } else { Some(focused_space(&displays)?) };
     let window: Vec<SavedWindow> = session(&displays)
         .into_iter()
-        .filter(|(w, _, _)| focused.is_none_or(|id| w.id == id))
+        .filter(|(_, display, space)| scope.as_ref().is_none_or(|(d, s)| d == display && s == space))
         .filter(|(w, _, _)| only_app.is_none_or(|app| w.owner == app))
         .map(|(w, display, space)| SavedWindow {
             app: w.owner,
@@ -263,17 +271,17 @@ pub fn command(args: &[String]) -> Result<(), String> {
         [cmd] if cmd == "list" => list(),
         [cmd, name] if cmd == "restore" => restore(name),
         [cmd, name, flags @ ..] if cmd == "save" => {
-            let mut only_focused = false;
+            let mut all_spaces = false;
             let mut only_app = None;
             let mut rest = flags.iter();
             while let Some(flag) = rest.next() {
                 match flag.as_str() {
-                    "--window" => only_focused = true,
+                    "--all" => all_spaces = true,
                     "--only" => only_app = Some(rest.next().ok_or(USAGE)?.as_str()),
                     _ => return Err(USAGE.into()),
                 }
             }
-            save(name, only_focused, only_app)
+            save(name, all_spaces, only_app)
         }
         _ => Err(USAGE.into()),
     }

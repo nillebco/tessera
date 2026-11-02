@@ -9,9 +9,13 @@ use std::thread::sleep;
 use std::time::Duration;
 
 const SPACE_ANIMATION_MS: u64 = 700;
+const HID_STATE: i32 = 1;
+const MODIFIER_POLLS: u32 = 30;
+const MODIFIER_POLL: Duration = Duration::from_millis(50);
 
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
 }
 
 fn hotkey_field(n: u32, field: &str) -> Option<String> {
@@ -25,6 +29,18 @@ fn hotkey_field(n: u32, field: &str) -> Option<String> {
 }
 
 /// Returns (keycode, modifier flags) for an enabled "Switch to Desktop N" shortcut.
+/// Keys still held from the triggering shortcut would corrupt anything posted now: macOS
+/// ignores the Desktop shortcut under them, and a held Ctrl turns a click into a right click.
+pub fn wait_modifiers_released() {
+    let held = (CGEventFlags::CGEventFlagShift | CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagAlternate).bits();
+    for _ in 0..MODIFIER_POLLS {
+        if unsafe { CGEventSourceFlagsState(HID_STATE) } & held == 0 {
+            return;
+        }
+        sleep(MODIFIER_POLL);
+    }
+}
+
 pub fn hotkey(n: u32) -> Result<(u16, u64), String> {
     let hint = format!("enable \"Switch to Desktop {n}\" in System Settings > Keyboard > Keyboard Shortcuts > Mission Control");
     if hotkey_field(n, "enabled").as_deref() != Some("true") {
@@ -59,6 +75,7 @@ pub fn switch_to(n: u32) -> Result<(), String> {
             return Err("macOS only has shortcuts for desktops 1-16".into());
         }
         let (code, mods) = hotkey(n)?;
+        wait_modifiers_released();
         post(code, mods)?;
         let mut switched = false;
         for _ in 0..20 {

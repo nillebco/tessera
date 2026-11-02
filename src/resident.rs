@@ -1,5 +1,6 @@
 //! The menu bar process: Ctrl+Alt+Space shows the overlay, a Space's key switches, Esc closes.
-//! Shift+Ctrl+Alt+key sends the focused window to that Space. Ctrl+Alt+= adds a Space.
+//! Ctrl+Alt+key switches directly. Shift+Ctrl+Alt+key sends the focused window to that
+//! Space. Ctrl+Alt+= adds a Space.
 //! Plain keys and Esc are only grabbed while the overlay shows, so they keep working elsewhere.
 use crate::keys::{resolve, Config};
 use crate::{add_space, focus, overlay, send, spaces, switch};
@@ -97,6 +98,12 @@ pub fn run() -> Result<(), String> {
 
     let add_key = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Equal);
     manager.register(add_key).map_err(|e| format!("cannot register Ctrl+Alt+=: {e}"))?;
+    let switch_keys = bindings(Some(Modifiers::CONTROL | Modifiers::ALT));
+    for (k, c) in &switch_keys {
+        if let Err(e) = manager.register(*k) {
+            eprintln!("tessera: cannot register switch to {c}: {e}");
+        }
+    }
     let send_keys = bindings(Some(Modifiers::SHIFT | Modifiers::CONTROL | Modifiers::ALT));
     for (k, c) in &send_keys {
         if let Err(e) = manager.register(*k) {
@@ -169,6 +176,15 @@ pub fn run() -> Result<(), String> {
             if e.id == add_key.id() {
                 std::thread::spawn(|| {
                     if let Err(e) = add_space::add_space() {
+                        eprintln!("tessera: {e}");
+                    }
+                });
+                continue;
+            }
+            if let Some((_, c)) = switch_keys.iter().find(|(k, _)| k.id() == e.id) {
+                let key = c.to_string();
+                std::thread::spawn(move || {
+                    if let Err(e) = resolve(&key).and_then(switch::switch_to) {
                         eprintln!("tessera: {e}");
                     }
                 });

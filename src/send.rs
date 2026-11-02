@@ -3,7 +3,7 @@
 //! title bar, and changes Space (and display, if needed) while still holding it.
 use crate::focus::{display_bounds, focused_window, move_window_to};
 use crate::spaces::{read_displays, spaces_of_window};
-use crate::switch::{hotkey, post};
+use crate::switch::{hotkey, post, wait_modifiers_released};
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
@@ -16,15 +16,11 @@ const SETTLE: Duration = Duration::from_millis(150);
 const NUDGE: f64 = 6.0;
 const POLL: Duration = Duration::from_millis(100);
 const POLLS: u32 = 25;
-const MODIFIER_POLLS: u32 = 30;
 
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
-    fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
 }
-
-const HID_STATE: i32 = 1;
 
 fn mouse(kind: CGEventType, at: CGPoint) -> Result<(), String> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| "no event source")?;
@@ -42,17 +38,6 @@ fn drag(from: CGPoint, to: CGPoint) -> Result<(), String> {
         sleep(STEP);
     }
     Ok(())
-}
-
-/// A held Ctrl turns the click into a right click, so wait for the shortcut's keys to be released.
-fn wait_modifiers_released() {
-    let held = (CGEventFlags::CGEventFlagShift | CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagAlternate).bits();
-    for _ in 0..MODIFIER_POLLS {
-        if unsafe { CGEventSourceFlagsState(HID_STATE) } & held == 0 {
-            return;
-        }
-        sleep(POLL);
-    }
 }
 
 fn wait_until(mut done: impl FnMut() -> bool) -> bool {

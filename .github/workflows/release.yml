@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$TAG" = "v$version" || { echo "tag $TAG but Cargo.toml says $version"; exit 1; }
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - name: Build and package
+        run: |
+          mkdir dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+            sh scripts/bundle.sh "target/$target/release/tessera" "build-$target/Tessera.app"
+            ditto -c -k --keepParent "build-$target/Tessera.app" "dist/tessera-$target.zip"
+          done
+          (cd dist && shasum -a 256 *.zip > sha256sums.txt)
+      - name: Publish
+        run: |
+          cat > notes.md <<'NOTES'
+          Download `tessera-aarch64-apple-darwin.zip` for Apple Silicon or `tessera-x86_64-apple-darwin.zip` for Intel, and move `Tessera.app` to `~/Applications`.
+
+          This build is ad-hoc signed and not notarized, so macOS blocks it on first launch. After checking `sha256sums.txt`, clear the quarantine flag:
+
+              xattr -d com.apple.quarantine ~/Applications/Tessera.app
+
+          Then open the app and grant Accessibility when prompted. The grant has to be repeated after each upgrade.
+          NOTES
+          sed -i '' 's/^          //' notes.md
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md

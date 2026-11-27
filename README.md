@@ -6,18 +6,17 @@ Early software: it relies on private macOS APIs and on simulated input, so expec
 
 ## Install
 
-Download the zip for your Mac from the [latest release](https://github.com/nillebco/tessera/releases/latest), `aarch64` for Apple Silicon or `x86_64` for Intel, then:
+Download `Tessera-<version>.zip` from the [latest release](https://github.com/nillebco/tessera/releases/latest) — one universal build for Apple Silicon and Intel — then:
 
 ```sh
 mkdir -p ~/Applications
-ditto -xk ~/Downloads/tessera-aarch64-apple-darwin.zip ~/Applications
-xattr -d com.apple.quarantine ~/Applications/Tessera.app
+ditto -xk ~/Downloads/Tessera-<version>.zip ~/Applications
 open ~/Applications/Tessera.app
 ```
 
-Releases are ad-hoc signed and not notarized, which is why macOS needs the quarantine flag cleared. Check the zip against `sha256sums.txt` first.
+Releases are signed with a Developer ID certificate and notarized by Apple, so macOS opens them without a Gatekeeper bypass. Check the zip against `sha256sums.txt` first.
 
-Grant Accessibility when prompted, under System Settings > Privacy & Security. Each upgrade needs this grant again, because an ad-hoc signature changes with every build.
+Grant Accessibility when prompted, under System Settings > Privacy & Security. Because the signature is stable, the grant survives upgrades.
 
 To run it from a terminal, add an alias for `~/Applications/Tessera.app/Contents/MacOS/tessera`.
 
@@ -28,6 +27,14 @@ sh scripts/install.sh
 ```
 
 This needs a Rust toolchain and installs into `~/Applications`. Set `TESSERA_SIGN_IDENTITY` to a code signing identity to keep the Accessibility grant across rebuilds.
+
+### Releasing
+
+```sh
+scripts/release 0.2.0 --publish
+```
+
+Builds a universal bundle, signs it with the nillebco Developer ID identity (hardened runtime, trusted timestamp), notarizes and staples it, and creates the GitHub release `v0.2.0` with `Tessera-0.2.0.zip` and `sha256sums.txt`. Pushing a matching `v*` tag runs the same pipeline on GitHub Actions, which needs the `DEVELOPER_ID_P12_BASE64`, `DEVELOPER_ID_P12_PASSWORD`, `ASC_KEY_P8_BASE64`, `ASC_KEY_ID` and `ASC_ISSUER_ID` repository secrets; see `nillebco/Documentation/macOS app distribution - Developer ID and notarization.md`.
 
 ## Shortcuts
 

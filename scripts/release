@@ -1,0 +1,162 @@
+#!/bin/sh
+#
+# Build a Developer ID signed, notarized and stapled Tessera-<version>.zip.
+#
+# Usage:
+#
+#   scripts/release                  release the version in Cargo.toml -> dist/Tessera-<version>.zip
+#   scripts/release 0.2.0            the same, after checking it matches Cargo.toml
+#   scripts/release 0.2.0 --publish  the same, then create the GitHub release v0.2.0
+#
+# One-time setup, local machine:
+#
+# - A "Developer ID Application" certificate in the login keychain, from the nillebco team
+#   S8T2KKG4YP. A free Personal Team can never issue one.
+# - notarytool credentials under the keychain profile "pressto-notary": the profile holds
+#   the Apple ID and the team, not a per-app secret, so every nillebco app can share it.
+#     xcrun notarytool store-credentials pressto-notary \
+#         --apple-id hello@nilleb.com --team-id S8T2KKG4YP
+#   Override the profile name with TESSERA_NOTARY_PROFILE.
+#
+# CI (.github/workflows/release.yml) instead supplies an App Store Connect API key, so no
+# keychain profile is read:
+#
+#   TESSERA_SIGN_IDENTITY  the imported identity, e.g.
+#                          "Developer ID Application: nillebco (S8T2KKG4YP)"
+#   TESSERA_NOTARY_KEY     path to the .p8 key
+#   TESSERA_NOTARY_KEY_ID  its Key ID
+#   TESSERA_NOTARY_ISSUER  its Issuer ID (Team keys only)
+#
+# See nillebco/Documentation/macOS app distribution - Developer ID and notarization.md in
+# the brain vault for how the certificate and the credentials are made.
+
+set -eu
+
+CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+VERSION=""
+PUBLISH=""
+for arg in "$@"; do
+    case "$arg" in
+        --publish) PUBLISH=--publish ;;
+        -h|--help)
+            sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        -*)
+            echo "error: unknown option $arg" >&2
+            exit 2
+            ;;
+        *)
+            if [ -n "$VERSION" ]; then
+                echo "error: more than one version given" >&2
+                exit 2
+            fi
+            VERSION=$arg
+            ;;
+    esac
+done
+VERSION=${VERSION:-$CARGO_VERSION}
+
+# Cargo.toml is the single source of the version; a mismatched argument (or a tag that
+# does not match it) would ship a bundle whose Info.plist disagrees with its release.
+if [ "$VERSION" != "$CARGO_VERSION" ]; then
+    echo "error: version $VERSION does not match Cargo.toml ($CARGO_VERSION): bump Cargo.toml first" >&2
+    exit 1
+fi
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+
+# GitHub repository to publish to, always derived from origin.
+REMOTE=$(git remote get-url origin 2>/dev/null || echo '')
+REPO=$(printf '%s' "$REMOTE" | sed -e 's#^.*github\.com[:/]##' -e 's#\.git$##')
+if [ -z "$REPO" ]; then
+    echo "error: cannot derive the GitHub repository from the origin remote" >&2
+    exit 1
+fi
+
+PROFILE=${TESSERA_NOTARY_PROFILE:-pressto-notary}
+IDENTITY=${TESSERA_SIGN_IDENTITY:-}
+if [ -z "$IDENTITY" ]; then
+    IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application.*\)"/\1/p' | head -1)
+fi
+if [ -z "$IDENTITY" ]; then
+    echo "error: no Developer ID Application identity in the keychain" >&2
+    echo "       distribution needs the nillebco team certificate, not Apple Development" >&2
+    exit 1
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+    echo "error: the working tree has uncommitted changes" >&2
+    exit 1
+fi
+
+BUILD=.build-release
+DIST=dist
+APP="$DIST/Tessera.app"
+ZIP="$DIST/Tessera-$VERSION.zip"
+
+rm -rf "$BUILD" "$DIST"
+mkdir -p "$BUILD" "$DIST"
+
+# One universal bundle rather than a zip per architecture: same download for Apple
+# Silicon and Intel, one checksum, one file for a Homebrew cask to point at.
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+    cargo build --release --locked --target "$target"
+done
+lipo -create -output "$BUILD/tessera" \
+    target/aarch64-apple-darwin/release/tessera \
+    target/x86_64-apple-darwin/release/tessera
+lipo -info "$BUILD/tessera"
+
+TESSERA_VERSION="$VERSION" TESSERA_SIGN_IDENTITY="$IDENTITY" \
+    sh scripts/bundle.sh "$BUILD/tessera" "$APP"
+
+codesign --verify --strict --deep --verbose=2 "$APP"
+codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier|flags='
+
+ditto -c -k --keepParent "$APP" "$ZIP"
+
+# Local runs read the keychain profile; CI passes an App Store Connect API key, which
+# notarytool reads straight from the .p8 file.
+if [ -n "${TESSERA_NOTARY_KEY:-}" ]; then
+    set -- --key "$TESSERA_NOTARY_KEY" --key-id "${TESSERA_NOTARY_KEY_ID:?TESSERA_NOTARY_KEY_ID is required with TESSERA_NOTARY_KEY}"
+    if [ -n "${TESSERA_NOTARY_ISSUER:-}" ]; then
+        set -- "$@" --issuer "$TESSERA_NOTARY_ISSUER"
+    fi
+    xcrun notarytool submit "$ZIP" "$@" --wait
+else
+    xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
+fi
+
+xcrun stapler staple "$APP"
+spctl --assess --type execute --verbose "$APP"
+
+# Re-zip so the download carries the stapled ticket (works offline).
+rm "$ZIP"
+ditto -c -k --keepParent "$APP" "$ZIP"
+(cd "$DIST" && shasum -a 256 "Tessera-$VERSION.zip" > sha256sums.txt && cat sha256sums.txt)
+
+if [ "$PUBLISH" = "--publish" ]; then
+    # In CI the tag is what triggered the run, so it already exists and pushing it again
+    # would fail.
+    if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+        echo "tag v$VERSION already exists"
+    else
+        git tag -a "v$VERSION" -m "Tessera $VERSION"
+        git push origin "v$VERSION"
+    fi
+    printf '%s\n' \
+        "Download \`Tessera-$VERSION.zip\` (universal: Apple Silicon and Intel), unzip it and move \`Tessera.app\` to \`~/Applications\`:" \
+        "" \
+        "    mkdir -p ~/Applications" \
+        "    ditto -xk ~/Downloads/Tessera-$VERSION.zip ~/Applications" \
+        "    open ~/Applications/Tessera.app" \
+        "" \
+        "Signed with a Developer ID certificate and notarized by Apple — no Gatekeeper bypass needed, and the Accessibility grant survives upgrades. Check the zip against \`sha256sums.txt\`." \
+        > "$DIST/notes.md"
+    gh release create "v$VERSION" "$ZIP" "$DIST/sha256sums.txt" --repo "$REPO" --verify-tag \
+        --title "Tessera $VERSION" --notes-file "$DIST/notes.md"
+fi

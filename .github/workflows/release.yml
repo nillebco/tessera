@@ -1,49 +1,135 @@
 name: Release
 
+# Tag pushes build, sign, notarize, staple and publish Tessera-<version>.zip.
+# workflow_dispatch is for rehearsing the pipeline: with dry_run it only builds.
+
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, e.g. 0.2.0 (a tag push uses the tag name instead)"
+        required: true
+      dry_run:
+        description: "Build and ad-hoc sign only: no certificate, no notarization, no GitHub release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: macos-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Check the tag matches Cargo.toml
+
+      - name: Resolve version
         run: |
+          set -eu
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          [ -n "$VERSION" ] || { echo "::error::no version given"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version: $VERSION"
+
+      - name: Check the version matches Cargo.toml
+        run: |
+          set -eu
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          test "$TAG" = "v$version" || { echo "tag $TAG but Cargo.toml says $version"; exit 1; }
+          test "$VERSION" = "$version" || { echo "::error::tag says $VERSION but Cargo.toml says $version"; exit 1; }
+
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
       - run: cargo test --locked
-      - name: Build and package
+
+      # Nothing below needs secrets, so the pipeline can be rehearsed on a fork
+      # before the certificate and API key exist.
+      - name: Build (dry run)
+        if: ${{ inputs.dry_run }}
         run: |
-          mkdir dist
+          set -eu
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --target "$target"
-            sh scripts/bundle.sh "target/$target/release/tessera" "build-$target/Tessera.app"
-            ditto -c -k --keepParent "build-$target/Tessera.app" "dist/tessera-$target.zip"
           done
-          (cd dist && shasum -a 256 *.zip > sha256sums.txt)
-      - name: Publish
+          lipo -create -output .build-release-tessera \
+            "target/aarch64-apple-darwin/release/tessera" \
+            "target/x86_64-apple-darwin/release/tessera"
+          lipo -info .build-release-tessera
+          TESSERA_VERSION="$VERSION" sh scripts/bundle.sh .build-release-tessera build/Tessera.app
+          codesign -dv --verbose=2 build/Tessera.app || true
+          defaults read "$PWD/build/Tessera.app/Contents/Info.plist" CFBundleShortVersionString
+
+      - name: Check secrets
+        if: ${{ ! inputs.dry_run }}
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          ASC_KEY: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          cat > notes.md <<'NOTES'
-          Download `tessera-aarch64-apple-darwin.zip` for Apple Silicon or `tessera-x86_64-apple-darwin.zip` for Intel, and move `Tessera.app` to `~/Applications`.
+          missing=""
+          [ -n "$P12" ] || missing="$missing DEVELOPER_ID_P12_BASE64"
+          [ -n "$P12_PASSWORD" ] || missing="$missing DEVELOPER_ID_P12_PASSWORD"
+          [ -n "$ASC_KEY" ] || missing="$missing ASC_KEY_P8_BASE64"
+          [ -n "$ASC_KEY_ID" ] || missing="$missing ASC_KEY_ID"
+          [ -n "$ASC_ISSUER_ID" ] || missing="$missing ASC_ISSUER_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::missing repository secrets:$missing"
+            exit 1
+          fi
 
-          This build is ad-hoc signed and not notarized, so macOS blocks it on first launch. After checking `sha256sums.txt`, clear the quarantine flag:
+      - name: Import Developer ID certificate
+        if: ${{ ! inputs.dry_run }}
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set -eu
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          printf '%s' "$P12" | openssl base64 -d -A -out "$RUNNER_TEMP/identity.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/identity.p12" -k "$KEYCHAIN" \
+            -P "$P12_PASSWORD" -T /usr/bin/codesign
+          # Without the partition list codesign cannot use the key unattended.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm -f "$RUNNER_TEMP/identity.p12"
+          security find-identity -v -p codesigning "$KEYCHAIN"
 
-              xattr -d com.apple.quarantine ~/Applications/Tessera.app
-
-          Then open the app and grant Accessibility when prompted. The grant has to be repeated after each upgrade.
-          NOTES
-          sed -i '' 's/^          //' notes.md
-          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md
+      - name: Build, sign, notarize, staple, publish
+        if: ${{ ! inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TESSERA_SIGN_IDENTITY: "Developer ID Application: nillebco (S8T2KKG4YP)"
+          ASC_KEY: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/asc"
+          KEY_PATH="$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s' "$ASC_KEY" | openssl base64 -d -A -out "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          TESSERA_NOTARY_KEY="$KEY_PATH" \
+          TESSERA_NOTARY_KEY_ID="$ASC_KEY_ID" \
+          TESSERA_NOTARY_ISSUER="$ASC_ISSUER_ID" \
+            sh scripts/release "$VERSION" --publish

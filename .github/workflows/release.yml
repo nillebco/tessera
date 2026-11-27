@@ -65,13 +65,13 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --target "$target"
           done
-          lipo -create -output .build-release-tessera \
+          lipo -create -output "$RUNNER_TEMP/tessera" \
             "target/aarch64-apple-darwin/release/tessera" \
             "target/x86_64-apple-darwin/release/tessera"
-          lipo -info .build-release-tessera
-          TESSERA_VERSION="$VERSION" sh scripts/bundle.sh .build-release-tessera build/Tessera.app
-          codesign -dv --verbose=2 build/Tessera.app || true
-          defaults read "$PWD/build/Tessera.app/Contents/Info.plist" CFBundleShortVersionString
+          TESSERA_VERSION="$VERSION" sh scripts/bundle.sh "$RUNNER_TEMP/tessera" "$RUNNER_TEMP/Tessera.app"
+          lipo -info "$RUNNER_TEMP/tessera"
+          codesign -dv --verbose=2 "$RUNNER_TEMP/Tessera.app"
+          defaults read "$RUNNER_TEMP/Tessera.app/Contents/Info.plist" CFBundleShortVersionString
 
       - name: Check secrets
         if: ${{ ! inputs.dry_run }}
